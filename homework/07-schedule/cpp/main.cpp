@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
-#include <deque>
+#include <list>
 #include <stdexcept>
 
 struct Cursor {
@@ -97,7 +97,7 @@ struct MutexState {
   int owner = -1;
   int depth = 0;
   std::vector<int> readers;
-  std::deque<Request> queue;
+  std::list<Request> queue;
 };
 
 struct Access {
@@ -113,7 +113,7 @@ struct Variable {
 
 struct Expired {
   int mutex;
-  Request request;
+  std::list<Request>::iterator position;
 };
 
 static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
@@ -141,12 +141,16 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     event("acq", request.thread, m);
   };
 
-  auto wake = [&](int m) {
+  auto wake = [&](int m, bool sharedOnly) {
     auto& state = mutexes[m];
-    if (state.owner != -1 || !state.readers.empty()) { return; }
+    if (!sharedOnly && !state.readers.empty()) {
+      return;
+    }
     while (!state.queue.empty() && state.owner == -1) {
       Request request = state.queue.front();
-      if (!state.readers.empty() && request.mode != 'S') { break; }
+      if (request.mode != 'S' && (sharedOnly || !state.readers.empty())) {
+        break;
+      }
       state.queue.pop_front();
       acquire(m, request);
     }
@@ -202,25 +206,28 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     std::vector<Expired> expired;
     for (int m = 0; m < nmutexes; ++m) {
       auto& queue = mutexes[m].queue;
-      auto timedOut = [&](const Request& request) {
-        return request.mode == 'Y' && request.deadline <= now;
-      };
-      for (const auto& request : queue) {
-        if (timedOut(request)) {
-          expired.push_back({m, request});
+      for (auto it = queue.begin(); it != queue.end(); ++it) {
+        if (it->mode == 'Y' && it->deadline <= now) {
+          expired.push_back({m, it});
         }
       }
-      std::erase_if(queue, timedOut);
     }
     std::sort(expired.begin(), expired.end(), [](const Expired& a, const Expired& b) {
-      if (a.request.deadline != b.request.deadline) {
-        return a.request.deadline < b.request.deadline;
+      if (a.position->deadline != b.position->deadline) {
+        return a.position->deadline < b.position->deadline;
       }
-      return a.request.order < b.request.order;
+      return a.position->order < b.position->order;
     });
     for (const auto& item : expired) {
-      waiting[item.request.thread] = -1;
-      event("tmo", item.request.thread, item.mutex);
+      auto& queue = mutexes[item.mutex].queue;
+      int t = item.position->thread;
+      bool wasFirst = item.position == queue.begin();
+      queue.erase(item.position);
+      waiting[t] = -1;
+      event("tmo", t, item.mutex);
+      if (wasFirst && item.mutex % 4 == 3) {
+        wake(item.mutex, true);
+      }
     }
   };
 
@@ -249,7 +256,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     };
 
     bool race = conflicts(var.writer);
-    if (op.code == 'W' && var.writer.thread != t) {
+    if (op.code == 'W') {
       for (const auto& reader : var.reads) {
         race = race || conflicts(reader);
       }
@@ -297,7 +304,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
         state.readers.erase(reader);
       } else { return; }
       event("rel", t, m);
-      wake(m);
+      wake(m, false);
       return;
     }
 
@@ -334,6 +341,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
 
   std::mutex coordinator;
   std::condition_variable changed;
+  std::vector<std::condition_variable> ready(nthreads);
   int turn = -1;
   std::size_t index = 0;
   bool stop = false;
@@ -342,11 +350,11 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     workers.emplace_back([&, t] {
       std::unique_lock<std::mutex> lock(coordinator);
       while (true) {
-        changed.wait(lock, [&] { return stop || turn == t; });
+        ready[t].wait(lock, [&] { return stop || turn == t; });
         if (stop) { return; }
         run(ops[index], index);
         turn = -1;
-        changed.notify_all();
+        changed.notify_one();
       }
     });
   }
@@ -367,7 +375,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
         result = error.get_future();
       }
       turn = op.a;
-      changed.notify_all();
+      ready[op.a].notify_one();
       changed.wait(lock, [&] { return turn == -1; });
 
       if (result.valid()) {
@@ -381,7 +389,9 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     stop = true;
   }
 
-  changed.notify_all();
+  for (auto& workerReady : ready) {
+    workerReady.notify_one();
+  }
   for (auto& worker : workers) {
     worker.join();
   }
