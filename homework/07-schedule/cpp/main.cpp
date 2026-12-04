@@ -11,6 +11,7 @@
 #include <vector>
 #include <algorithm>
 #include <list>
+#include <map>
 #include <stdexcept>
 
 struct Cursor {
@@ -41,9 +42,9 @@ struct Cursor {
     }
     long long v = 0;
     while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) {
-      v = v * 10 + (s[p++] - '0');
+      v = v * 10 - (s[p++] - '0');
     }
-    return v * sign;
+    return sign == -1 ? v : -v;
   }
 
   std::string_view str() {
@@ -83,13 +84,14 @@ static Cursor at(std::string_view s, std::string_view key) {
 
 struct Op {
   char code;
-  int a, b, c;
+  int a, b;
+  long long c;
 };
 
 struct Request {
   char mode;
   int thread;
-  long long deadline;
+  unsigned long long deadline;
   std::size_t order;
 };
 
@@ -102,11 +104,11 @@ struct MutexState {
 
 struct Access {
   int thread = -1;
-  std::vector<int> locks;
+  std::map<int, int> locks;
 };
 
 struct Variable {
-  int value = 0;
+  long long value = 0;
   Access writer;
   std::vector<Access> reads;
 };
@@ -121,8 +123,9 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
   std::vector<MutexState> mutexes(nmutexes);
   std::vector<Variable> vars(nvars);
   std::vector<int> waiting(nthreads, -1);
+  std::vector<std::map<int, int>> held(nthreads);
   std::vector<std::string> log;
-  long long now = 0;
+  unsigned long long now = 0;
 
   auto event = [&](const char* name, int t, int id) {
     log.push_back(std::string(name) + ":" + std::to_string(t) + ":" +
@@ -133,9 +136,11 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     auto& state = mutexes[m];
     if (request.mode == 'S') {
       state.readers.push_back(request.thread);
+      held[request.thread][m] = 1;
     } else {
       state.owner = request.thread;
       ++state.depth;
+      held[request.thread][m] = 2;
     }
     waiting[request.thread] = -1;
     event("acq", request.thread, m);
@@ -157,26 +162,31 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
   };
 
   auto cycleMin = [&](int t, int m) {
-    std::vector<std::vector<int>> graph(nthreads);
-    std::vector<std::vector<int>> reverseGraph(nthreads);
+    std::vector<std::vector<int>> graph(nthreads + nmutexes);
+    std::vector<std::vector<int>> reverseGraph(nthreads + nmutexes);
+    auto addEdge = [&](int from, int to) {
+      graph[from].push_back(to);
+      reverseGraph[to].push_back(from);
+    };
     for (int thread = 0; thread < nthreads; ++thread) {
       int wanted = (thread == t ? m : waiting[thread]);
-      if (wanted == -1) { continue; }
-      const auto& state = mutexes[wanted];
-      if (state.owner != -1 && state.owner != thread) {
-        graph[thread].push_back(state.owner);
-        reverseGraph[state.owner].push_back(thread);
+      if (wanted != -1) {
+        addEdge(thread, nthreads + wanted);
+      }
+    }
+    for (int mutex = 0; mutex < nmutexes; ++mutex) {
+      const auto& state = mutexes[mutex];
+      int node = nthreads + mutex;
+      if (state.owner != -1) {
+        addEdge(node, state.owner);
       }
       for (int reader : state.readers) {
-        if (reader != thread) {
-          graph[thread].push_back(reader);
-          reverseGraph[reader].push_back(thread);
-        }
+        addEdge(node, reader);
       }
     }
 
     auto reachable = [&](const std::vector<std::vector<int>>& edges) {
-      std::vector<bool> seen(nthreads, false);
+      std::vector<bool> seen(edges.size(), false);
       std::vector<int> queue{t};
       seen[t] = true;
       for (std::size_t i = 0; i < queue.size(); ++i) {
@@ -190,15 +200,17 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
       return seen;
     };
 
-    // Участник цикла достижим из t и может вернуться в t.
-    const auto fromThread = reachable(graph);
     const auto toThread = reachable(reverseGraph);
-    for (int thread = 0; thread < nthreads; ++thread) {
-      if (thread != t && fromThread[thread] && toThread[thread]) {
-        return std::min(t, thread);
+    if (!toThread[nthreads + m]) {
+      return -1;
+    }
+    const auto fromThread = reachable(graph);
+    for (int thread = 0; thread < t; ++thread) {
+      if (fromThread[thread] && toThread[thread]) {
+        return thread;
       }
     }
-    return -1;
+    return t;
   };
 
   auto tick = [&](int k) {
@@ -234,23 +246,15 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
   auto memory = [&](const Op& op) {
     int t = op.a;
     auto& var = vars[op.b];
-    Access current{t, std::vector<int>(nmutexes)};
-    for (int m = 0; m < nmutexes; ++m) {
-      const auto& state = mutexes[m];
-      if (state.owner == t) {
-        current.locks[m] = 2;
-      } else if (std::find(state.readers.begin(), state.readers.end(), t) !=
-                 state.readers.end()) {
-        current.locks[m] = 1;
-      }
-    }
+    const auto& current = held[t];
 
     auto conflicts = [&](const Access& previous) {
       if (previous.thread == -1 || previous.thread == t) { return false; }
-      for (int m = 0; m < nmutexes; ++m) {
-        int a = current.locks[m];
-        int b = previous.locks[m];
-        if (a > 0 && b > 0 && (a == 2 || b == 2)) { return false; }
+      for (const auto& [m, mode] : previous.locks) {
+        auto lock = current.find(m);
+        if (lock != current.end() && (mode == 2 || lock->second == 2)) {
+          return false;
+        }
       }
       return true;
     };
@@ -267,10 +271,10 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     if (op.code == 'R') {
       log.push_back("val:" + std::to_string(t) + ":" + std::to_string(op.b) +
                     ":" + std::to_string(var.value));
-      var.reads.push_back(current);
+      var.reads.push_back({t, current});
     } else {
       var.value = op.c;
-      var.writer = current;
+      var.writer = {t, current};
       var.reads.clear();
     }
   };
@@ -299,16 +303,22 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
       if (state.owner == t) {
         if (--state.depth == 0) {
           state.owner = -1;
+          held[t].erase(m);
         }
       } else if (reader != state.readers.end()) {
         state.readers.erase(reader);
+        if (std::find(state.readers.begin(), state.readers.end(), t) ==
+            state.readers.end()) {
+          held[t].erase(m);
+        }
       } else { return; }
       event("rel", t, m);
       wake(m, false);
       return;
     }
 
-    Request request{code, t, now + (code == 'Y' ? op.c : 0), order};
+    auto timeout = static_cast<unsigned long long>(code == 'Y' ? op.c : 0);
+    Request request{code, t, now + timeout, order};
     bool recursive = code == 'L' && m % 4 == 1 && state.owner == t;
     bool onlyOwner = state.owner == t ||
         (reader != state.readers.end() &&
@@ -419,7 +429,12 @@ int main() {
       if (i == 0) {
         o.code = c.str()[0];
       } else {
-        (i == 1 ? o.a : i == 2 ? o.b : o.c) = (int)c.num();
+        long long value = c.num();
+        if (i == 3) {
+          o.c = value;
+        } else {
+          (i == 1 ? o.a : o.b) = static_cast<int>(value);
+        }
       }
       ++i;
     });
