@@ -1,0 +1,6 @@
+/build/
+/cpp/build/
+.venv/
+__pycache__/
+trace.json
+trace.png
