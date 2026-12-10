@@ -13,17 +13,37 @@ def main():
 
     trace = json.loads(args.trace.read_text(encoding="utf-8"))
     figure, (route, commands) = plt.subplots(1, 2, figsize=(9, 4))
-    if trace["path"]:
+    if trace.get("path"):
         route.plot(*zip(*trace["path"]), "o--", label="Input path")
+    paths_by_client = {}
+    speeds_by_client = {}
     for index, frame in enumerate(trace["frames"]):
+        client = frame.get("client")
+        label = f"Frame {index}"
+        if client is not None:
+            speeds_by_client.setdefault(client, []).append((index, frame["speed"]))
+            path = frame["path"]
+            if path and path != paths_by_client.get(client):
+                route.plot(*zip(*path), "o--", label=f"{client} input, frame {index}")
+            paths_by_client[client] = path
+            label = f"{client}, frame {index}"
+
         samples = frame["trajectory"]
         if samples:
             route.plot([p["x"] for p in samples], [p["y"] for p in samples], ".-",
-                       label=f"Frame {index}")
+                       label=label)
     route.set(xlabel="x (m)", ylabel="y (m)", title="Path and trajectory")
-    route.legend()
-    speeds = [frame["speed"] for frame in trace["frames"]]
-    commands.step(range(len(speeds)), speeds, where="mid", marker="o")
+    if route.lines:
+        route.legend()
+
+    if speeds_by_client:
+        for client, events in speeds_by_client.items():
+            indices, speeds = zip(*events)
+            commands.step(indices, speeds, where="post", marker="o", label=client)
+        commands.legend()
+    else:
+        speeds = [frame["speed"] for frame in trace["frames"]]
+        commands.step(range(len(speeds)), speeds, where="mid", marker="o")
     commands.set(xlabel="Frame", ylabel="Speed (m/s)", title="Motion command")
     figure.tight_layout()
 
