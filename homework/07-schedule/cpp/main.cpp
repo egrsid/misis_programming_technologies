@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <list>
 #include <set>
 #include <stdexcept>
@@ -165,65 +166,41 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
       return -1;
     }
 
-    std::vector<std::vector<int>> graph(nthreads + nmutexes);
-    std::vector<std::vector<int>> reverseGraph(nthreads + nmutexes);
-    auto addEdge = [&](int from, int to) {
-      graph[from].push_back(to);
-      reverseGraph[to].push_back(from);
-    };
-    for (int mutex = 0; mutex < nmutexes; ++mutex) {
-      const auto& state = mutexes[mutex];
-      int node = nthreads + mutex;
+    std::vector<bool> visited(nthreads, false);
+    std::vector<int> path;
+    std::function<bool(int)> findCycle = [&](int thread) {
+      visited[thread] = true;
+      const int requested = thread == t ? m : waiting[thread];
+      if (requested == -1) {
+        return false;
+      }
+
+      const auto& state = mutexes[requested];
+      std::vector<int> blockers = state.readers;
       if (state.owner != -1) {
-        addEdge(node, state.owner);
+        blockers.push_back(state.owner);
       }
-      for (int reader : state.readers) {
-        addEdge(node, reader);
-      }
-
-      int ahead = -1;
       for (const auto& request : state.queue) {
-        addEdge(request.thread, node);
-        if (ahead != -1) {
-          addEdge(request.thread, ahead);
+        if (request.thread == thread) {
+          break;
         }
-        ahead = request.thread;
+        blockers.push_back(request.thread);
       }
-      if (mutex == m) {
-        addEdge(t, node);
-        if (ahead != -1) {
-          addEdge(t, ahead);
-        }
-      }
-    }
-
-    auto reachable = [&](const std::vector<std::vector<int>>& edges) {
-      std::vector<bool> seen(edges.size(), false);
-      std::vector<int> queue{t};
-      seen[t] = true;
-      for (std::size_t i = 0; i < queue.size(); ++i) {
-        for (int next : edges[queue[i]]) {
-          if (!seen[next]) {
-            seen[next] = true;
-            queue.push_back(next);
-          }
+      std::sort(blockers.begin(), blockers.end());
+      path.push_back(thread);
+      for (int blocker : blockers) {
+        if (blocker == t || (!visited[blocker] && findCycle(blocker))) {
+          return true;
         }
       }
-      return seen;
+      path.pop_back();
+      return false;
     };
 
-    const auto toThread = reachable(reverseGraph);
-    if (std::none_of(graph[t].begin(), graph[t].end(),
-                     [&](int next) { return toThread[next]; })) {
+    if (!findCycle(t)) {
       return -1;
     }
-    const auto fromThread = reachable(graph);
-    for (int thread = 0; thread < t; ++thread) {
-      if (fromThread[thread] && toThread[thread]) {
-        return thread;
-      }
-    }
-    return t;
+    return *std::min_element(path.begin(), path.end());
   };
 
   auto tick = [&](long long k) {
