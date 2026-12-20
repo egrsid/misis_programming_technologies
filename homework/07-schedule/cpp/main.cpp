@@ -91,7 +91,7 @@ struct Op {
 struct Request {
   char mode;
   int thread;
-  unsigned long long deadline;
+  long long remaining;
   std::size_t order;
 };
 
@@ -125,7 +125,6 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
   std::vector<int> waiting(nthreads, -1);
   std::vector<std::set<int>> held(nthreads);
   std::vector<std::string> log;
-  unsigned long long now = 0;
 
   auto event = [&](const char* name, int t, int id) {
     log.push_back(std::string(name) + ":" + std::to_string(t) + ":" +
@@ -182,7 +181,6 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
         addEdge(node, reader);
       }
 
-      // Через предыдущего в очереди достижимы все запросы перед ним.
       int ahead = -1;
       for (const auto& request : state.queue) {
         addEdge(request.thread, node);
@@ -228,20 +226,25 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     return t;
   };
 
-  auto tick = [&](int k) {
-    now += k;
+  auto tick = [&](long long k) {
     std::vector<Expired> expired;
     for (int m = 0; m < nmutexes; ++m) {
       auto& queue = mutexes[m].queue;
       for (auto it = queue.begin(); it != queue.end(); ++it) {
-        if (it->mode == 'Y' && it->deadline <= now) {
+        if (it->mode != 'Y') {
+          continue;
+        }
+        if (it->remaining <= k) {
           expired.push_back({m, it});
+        } else {
+          it->remaining -= k;
         }
       }
     }
+
     std::sort(expired.begin(), expired.end(), [](const Expired& a, const Expired& b) {
-      if (a.position->deadline != b.position->deadline) {
-        return a.position->deadline < b.position->deadline;
+      if (a.position->remaining != b.position->remaining) {
+        return a.position->remaining < b.position->remaining;
       }
       return a.position->order < b.position->order;
     });
@@ -295,7 +298,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     int t = op.a;
     if (code == 'E') {
       try {
-        throw std::runtime_error(std::to_string(op.b));
+        throw std::runtime_error(std::to_string(op.c));
       } catch (...) {
         error.set_exception(std::current_exception());
       }
@@ -324,8 +327,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
       return;
     }
 
-    auto timeout = static_cast<unsigned long long>(code == 'Y' ? op.c : 0);
-    Request request{code, t, now + timeout, order};
+    Request request{code, t, code == 'Y' ? op.c : 0, order};
     bool recursive = code == 'L' && m % 4 == 1 && state.owner == t;
 
     if (!recursive && held[t].contains(m) && !(code == 'Y' && op.c == 0)) {
@@ -377,7 +379,7 @@ static std::vector<std::string> solve(int nthreads, int nmutexes, int nvars,
     for (index = 0; index < ops.size(); ++index) {
       const Op& op = ops[index];
       if (op.code == 'K') {
-        tick(op.a);
+        tick(op.c);
         continue;
       }
       if (waiting[op.a] != -1) { continue; }
@@ -433,7 +435,7 @@ int main() {
         o.code = c.str()[0];
       } else {
         long long value = c.num();
-        if (i == 3) {
+        if (i == 3 || o.code == 'K' || (o.code == 'E' && i == 2)) {
           o.c = value;
         } else {
           (i == 1 ? o.a : o.b) = static_cast<int>(value);
