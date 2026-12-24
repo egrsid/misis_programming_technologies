@@ -1,0 +1,2 @@
+{"id":"legacy-order-and-duplicates","input":["","10 2 math","1 2 law","10 2 art","","10 1 history"],"expected":["10 2 math","1 2 law","10 1 history"]}
+{"id":"new-only","input":["12|13|math_1","12|13|law","2|11|art-2"],"expected":["12 13 math_1","2 11 art-2"]}
