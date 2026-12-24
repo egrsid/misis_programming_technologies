@@ -1,0 +1,3 @@
+{"id":"empty-text","input":["text"],"expected":[]}
+{"id":"text-retry","input":["text","g b 80","g a 90","g a 20"],"expected":["g a 20","g b 80"]}
+{"id":"csv-retry","input":["csv","g b 80","g a 90","g a 20"],"expected":["g,a,20","g,b,80"]}
