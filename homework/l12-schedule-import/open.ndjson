@@ -1,0 +1,3 @@
+{"id":"empty","input":[],"expected":[]}
+{"id":"legacy-first-wins","input":["1 1 a","","1 1 b"],"expected":["1 1 a"]}
+{"id":"mixed","input":["1 2 math","1|2|physics","2|1|history","2 1 law"],"expected":["1 2 math","2 1 history"]}
